@@ -5,10 +5,13 @@ import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+import sys
+
 from land_watch import (
     EXIT_ATTENTION,
     EXIT_MERGED,
     EXIT_TIMEOUT,
+    EventStream,
     Options,
     PullRequest,
     Snapshot,
@@ -166,15 +169,18 @@ class FakeClock:
         self.current += timedelta(seconds=seconds)
 
 
-def run_watcher(snapshots: list[Snapshot], *, dry_run: bool = False, timeout_minutes: int = 60):
+def run_watcher(snapshots: list[Snapshot], *, dry_run: bool = False, timeout_minutes: int = 60,
+                idle_interval: float | None = None, reads: list[datetime] | None = None):
     clock = FakeClock()
-    reads = iter(snapshots)
+    pending = iter(snapshots)
     posts: list[datetime] = []
     last = {"value": snapshots[-1]}
 
     def fetch(pr, since, own_ids):
+        if reads is not None:
+            reads.append(clock.now())
         try:
-            last["value"] = next(reads)
+            last["value"] = next(pending)
         except StopIteration:
             pass
         return last["value"]
@@ -187,13 +193,14 @@ def run_watcher(snapshots: list[Snapshot], *, dry_run: bool = False, timeout_min
         PullRequest("owner", "repo", 1),
         OPTIONS,
         interval=60,
+        idle_interval=idle_interval,
         timeout=timedelta(minutes=timeout_minutes),
         ack_timeout=timedelta(minutes=5),
         dry_run=dry_run,
         fetch=fetch,
         post=post,
         now=clock.now,
-        sleep=clock.sleep,
+        wait=clock.sleep,
         log=lambda line: None,
     )
     return watcher.run(), posts
@@ -262,6 +269,57 @@ class WatcherTests(unittest.TestCase):
         result, posts = run_watcher([snapshot(unresolved_threads=2)])
         self.assertEqual(posts, [])
         self.assertEqual(result.code, EXIT_ATTENTION)
+
+    def test_idle_interval_applies_only_while_waiting(self):
+        pending = snapshot(checks=[{"name": "aggregate", "state": "PENDING"}])
+        merged = snapshot(state="MERGED", merge_commit="c" * 40, merged_at="2030-01-01T12:30:00Z")
+        reads: list[datetime] = []
+        result, posts = run_watcher([pending, snapshot(), snapshot(), snapshot(mergify=queued(at="2030-01-01T12:11:00Z")),
+                                     merged], idle_interval=600, reads=reads)
+        minutes = [int((r - START).total_seconds() // 60) for r in reads]
+        # Waiting and queued reads use the idle interval; the confirming read and the acknowledgement use 60 s.
+        self.assertEqual(minutes, [0, 10, 11, 12, 22])
+        self.assertEqual(posts, [START + timedelta(minutes=11)])
+        self.assertEqual(result.code, EXIT_MERGED)
+
+
+def fake_listener(script: str) -> EventStream:
+    return EventStream([sys.executable, "-c", script], log=lambda line: None)
+
+
+class EventStreamTests(unittest.TestCase):
+    def test_event_line_wakes_the_wait(self):
+        stream = fake_listener(
+            "import sys, time\n"
+            "print('Listening for events.', file=sys.stderr, flush=True)\n"
+            "time.sleep(0.2)\n"
+            "print('com.github.pull_request.state.changed.v1', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        try:
+            self.assertTrue(stream.start())
+            self.assertTrue(stream.changed.wait(5))
+        finally:
+            stream.stop()
+
+    def test_stream_that_fails_to_attach_reports_the_error(self):
+        stream = fake_listener("import sys\nprint('HTTP 403: Forbidden', file=sys.stderr)\nsys.exit(1)\n")
+        self.assertFalse(stream.start())
+        self.assertIn("403", stream.last_error)
+
+    def test_reattach_wakes_the_wait(self):
+        stream = fake_listener(
+            "import sys, time\n"
+            "print('Listening for events.', file=sys.stderr, flush=True)\n"
+            "time.sleep(0.2)\n"
+            "print('Listening for events.', file=sys.stderr, flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        try:
+            self.assertTrue(stream.start())
+            self.assertTrue(stream.changed.wait(5))
+        finally:
+            stream.stop()
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -33,6 +34,14 @@ READY_READS = 2
 # Mergify can update its status comment a moment before GitHub reports the merge.
 NON_CHECKING_READS = 2
 MAX_CONSECUTIVE_ERRORS = 5
+LISTEN_EVENTS = ",".join(
+    f"com.github.pull_request.{name}.v1"
+    for name in ("review.submitted", "state.changed", "head.changed", "merge_conflict", "check_suite.status.changed")
+)
+ATTACHED_PREFIX = "Listening for events"
+ATTACH_TIMEOUT_SECONDS = 30
+# CI completes several check suites close together, so one read after a short pause covers the burst.
+SETTLE_SECONDS = 5
 
 
 class GhError(RuntimeError):
@@ -267,6 +276,92 @@ def post_queue_comment(pr: PullRequest) -> tuple[int, str]:
     return row[0], row[1]
 
 
+class EventStream:
+    """Run `gh event listen --follow` on the pull request and wake the watcher on each event.
+
+    GitHub sends no event for a new comment or a Mergify status comment. So the watcher still reads on a slow
+    fallback interval while the stream is attached.
+    """
+
+    def __init__(self, command: list[str], log: Callable[[str], None]):
+        self.command, self.log = command, log
+        self.changed = threading.Event()
+        self.attached = threading.Event()
+        self.alive = False
+        self.last_error = ""
+        self.process: subprocess.Popen | None = None
+
+    @classmethod
+    def for_pull_request(cls, pr: PullRequest, log: Callable[[str], None]) -> EventStream:
+        return cls(["gh", "event", "listen", "--follow", "--resource", pr.url, "--event", LISTEN_EVENTS,
+                    "--jq", ".type"], log)
+
+    def start(self) -> bool:
+        try:
+            self.process = subprocess.Popen(self.command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        except OSError as error:
+            self.last_error = str(error)
+            return False
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        deadline = time.monotonic() + ATTACH_TIMEOUT_SECONDS
+        while not self.attached.wait(0.1) and self.process.poll() is None and time.monotonic() < deadline:
+            pass
+        if not self.attached.is_set() or self.process.poll() is not None:
+            # The stderr reader can lag the exit, so give it a moment to record the error line.
+            time.sleep(0.2)
+            self.stop()
+            self.last_error = self.last_error or "the event stream did not attach"
+            return False
+        self.alive = True
+        return True
+
+    def _read_stderr(self) -> None:
+        assert self.process and self.process.stderr
+        try:
+            for line in self.process.stderr:
+                line = line.strip()
+                if line.startswith(ATTACHED_PREFIX):
+                    # gh drops the events that happen while it reconnects, so a re-attach needs a fresh read.
+                    if self.attached.is_set():
+                        self.changed.set()
+                    self.attached.set()
+                elif line:
+                    self.last_error = line
+        except (OSError, ValueError):
+            # stop() closes the pipe under this reader.
+            pass
+
+    def _read_stdout(self) -> None:
+        assert self.process and self.process.stdout
+        try:
+            for line in self.process.stdout:
+                if line.strip():
+                    self.log(f"event {line.strip()}")
+                    self.changed.set()
+        except (OSError, ValueError):
+            pass
+        self.alive = False
+        self.changed.set()
+
+    def wait(self, seconds: float) -> None:
+        if self.changed.wait(seconds) and self.alive:
+            time.sleep(SETTLE_SECONDS)
+        self.changed.clear()
+
+    def stop(self) -> None:
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        for pipe in (self.process.stdout, self.process.stderr) if self.process else ():
+            if pipe:
+                pipe.close()
+
+
 @dataclass
 class Result:
     code: int
@@ -282,18 +377,20 @@ class Watcher:
         options: Options,
         *,
         interval: float,
+        idle_interval: float | None = None,
         timeout: timedelta,
         ack_timeout: timedelta,
         dry_run: bool,
         fetch: Callable[[PullRequest, datetime, set[int]], Snapshot] = fetch_snapshot,
         post: Callable[[PullRequest], tuple[int, str]] = post_queue_comment,
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-        sleep: Callable[[float], None] = time.sleep,
+        wait: Callable[[float], None] = time.sleep,
         log: Callable[[str], None] = lambda line: print(line, flush=True),
     ):
         self.pr, self.options = pr, options
         self.interval, self.timeout, self.ack_timeout, self.dry_run = interval, timeout, ack_timeout, dry_run
-        self.fetch, self.post, self.now, self.sleep, self.log = fetch, post, now, sleep, log
+        self.idle_interval = interval if idle_interval is None else idle_interval
+        self.fetch, self.post, self.now, self.wait, self.log = fetch, post, now, wait, log
         self.own_comment_ids: set[int] = set()
         self.last_status = ""
 
@@ -316,7 +413,7 @@ class Watcher:
                 self.status(f"read failed ({errors}/{MAX_CONSECUTIVE_ERRORS}): {error}")
                 if errors >= MAX_CONSECUTIVE_ERRORS:
                     return Result(EXIT_ERROR, "error", [str(error)])
-                self.sleep(self.interval)
+                self.wait(self.interval)
                 continue
 
             if s.state == "MERGED":
@@ -368,7 +465,9 @@ class Watcher:
                     non_checking_reads = 0
                     step = (s.mergify or {}).get("step", "")
                     self.status(f"queued: {step}" if step else "queued")
-            self.sleep(self.interval)
+            # The second ready read and the Mergify reply follow no GitHub event, so they keep the short interval.
+            confirming = (phase == "ready" and ready_reads > 0) or phase == "acknowledging"
+            self.wait(self.interval if confirming else self.idle_interval)
         return Result(EXIT_TIMEOUT, "timeout", [f"no merge within {self.timeout}"])
 
 
@@ -381,7 +480,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--one-of-label", default="", help="comma-separated labels, of which exactly one must be set")
     parser.add_argument("--ignore-check", default=r"^Mergify ", help="regex of check names to ignore")
     parser.add_argument("--ignore-commenter", default="", help="regex of logins whose new comments do not stop the run")
-    parser.add_argument("--interval", type=float, default=60, help="seconds between reads")
+    parser.add_argument("--interval", type=float, default=60,
+                        help="seconds between reads that confirm a state, and between all reads without events")
+    parser.add_argument("--idle-interval", type=float, default=600,
+                        help="seconds between fallback reads while the event stream is attached")
+    parser.add_argument("--no-events", action="store_true", help="poll on --interval without gh event listen")
     parser.add_argument("--timeout-hours", type=float, default=6)
     parser.add_argument("--ack-timeout-minutes", type=float, default=5)
     parser.add_argument("--dry-run", action="store_true", help="read once, print the verdict, and post nothing")
@@ -404,15 +507,27 @@ def main(argv: list[str]) -> int:
         ignore_check=re.compile(args.ignore_check) if args.ignore_check else None,
         ignore_commenter=re.compile(args.ignore_commenter) if args.ignore_commenter else None,
     )
+    pr = PullRequest(match["owner"], match["repo"], int(match["number"]))
+    log = lambda line: print(line, flush=True)  # noqa: E731
+    stream = None if args.dry_run or args.no_events else EventStream.for_pull_request(pr, log)
+    if stream and not stream.start():
+        log(f"event stream unavailable, polling every {args.interval:g}s: {stream.last_error}")
+        stream = None
     watcher = Watcher(
-        PullRequest(match["owner"], match["repo"], int(match["number"])),
+        pr,
         options,
         interval=args.interval,
+        idle_interval=args.idle_interval if stream else args.interval,
+        wait=stream.wait if stream else time.sleep,
         timeout=timedelta(hours=args.timeout_hours),
         ack_timeout=timedelta(minutes=args.ack_timeout_minutes),
         dry_run=args.dry_run,
     )
-    result = watcher.run()
+    try:
+        result = watcher.run()
+    finally:
+        if stream:
+            stream.stop()
     print("RESULT " + json.dumps({"result": result.result, "reasons": result.reasons, **result.extra}), flush=True)
     return result.code
 
