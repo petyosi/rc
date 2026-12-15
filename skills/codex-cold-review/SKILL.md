@@ -19,7 +19,7 @@ A delegated reviewer must perform the review directly. It must not invoke this s
 
 1. Confirm that the current directory is the intended repository.
 2. Translate the user's scope into a short target description. Use `current worktree, including committed, staged, unstaged, and untracked changes` by default.
-3. For a pull request, include its URL or number. Do not check out another branch unless the user requested it. The runner's read-only sandbox permits `gh pr view` and `gh pr diff`.
+3. For a pull request, include its URL or number. Do not check out another branch unless the user requested it. For the Codex runner, also pass the pull request with `--pr`, and pass each issue that states the intent of the change with `--issue`. Codex's read-only sandbox has no network, so Codex cannot run `gh` itself.
 4. When delegating, do not pre-review or explain suspected issues to the reviewer. Preserve the independence of the review.
 
 ## Review directly or with a fresh subagent
@@ -34,12 +34,15 @@ Execute:
 
 ```bash
 ~/.claude/skills/codex-cold-review/scripts/run-review.sh \
-  --target "<target description>"
+  --target "<target description>" \
+  [--pr <number or URL>]... [--issue <number or URL>]...
 ```
+
+The runner fetches each `--pr` (description, comments and diff) and each `--issue` (description and comments) with `gh` before Codex starts, and gives Codex the files. If a fetch fails, the runner stops before the review. Run it from the repository that the numbers belong to.
 
 Add `--output /absolute/path/report.md` only when the user requests a durable report. Otherwise, let the runner create a temporary report.
 
-The runner always uses Codex `gpt-6-astra` (Astra) in Fast mode (`service_tier="priority"`). It has no option to select another model or tier. If the user asks for a different model, tell them that this skill uses only Astra. Effort defaults to `high`. Pass `--effort` only when the user asks for a different level. It invokes a non-persistent (`--ephemeral`) session with a `read-only` sandbox and hands Codex the sibling `code-review` global skill as the review contract, so both reviewers follow the same rubric.
+The runner always uses Codex `gpt-6-astra` (Astra) in Fast mode (`service_tier="priority"`). It has no option to select another model or tier. If the user asks for a different model, tell them that this skill uses only Astra. Effort defaults to `high`. Pass `--effort` only when the user asks for a different level. It invokes a non-persistent (`--ephemeral`) session with a `read-only` sandbox and no approval prompts (`approval_policy="never"`), because `codex exec` rejects every approval request. It hands Codex the sibling `code-review` global skill as the review contract, so both reviewers follow the same rubric.
 
 If execution fails because Codex is not installed or authenticated, report the exact failure and the required setup. Do not substitute an internal Claude review without saying so.
 
